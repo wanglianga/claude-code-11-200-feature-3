@@ -7,4 +7,16 @@ export default defineConfig({
   plugins: [react()],
   server: { host: '127.0.0.1', port: 5173 },
   preview: { host: '127.0.0.1', port: 4173 },
+  build: {
+    rollupOptions: {
+      output: {
+        // React 单独成块，使无框架的放映引导块保持极小、首屏不被 React 解析阻塞
+        manualChunks: (id) => {
+          if (id.includes('node_modules/react') || id.includes('node_modules/react-dom')) {
+            return 'react';
+          }
+        },
+      },
+    },
+  },
 });

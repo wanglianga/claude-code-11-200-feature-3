@@ -1,9 +1,6 @@
-import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
-import App from './App';
+import Panels from './Panels';
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
-);
+// React 只挂载外围台账面板；放映核心与样式由 boot-projector.ts 无框架引导。
+const el = document.getElementById('react-panels');
+if (el) createRoot(el).render(<Panels />);

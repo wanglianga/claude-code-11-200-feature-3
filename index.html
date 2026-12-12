@@ -3,10 +3,75 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>双幕星图放映台</title>
+    <title>天文馆星名放映台</title>
+    <script>
+      // 首屏资料预取：在 JS 模块下载/执行的同时并行拉取初始朝向所需的
+      // 两个环片星表与一份预制标签计划，缩短导航→就绪的关键路径。
+      (function () {
+        try {
+          var param = new URLSearchParams(location.search).get('bearing');
+          var centre = param === null ? 0 : parseInt(param, 10);
+          if (!(centre >= 0 && centre < 360)) centre = 0;
+          var WORLD = 1440, WIDTH = 240;
+          var mod = function (n) { return ((n % WORLD) + WORLD) % WORLD; };
+          var origin = centre * 4;
+          var first = Math.floor(mod(origin - WIDTH / 2) / WIDTH);
+          var second = Math.floor(mod(origin + WIDTH / 2 - 1) / WIDTH);
+          var urls = ['sky/cat/s' + first + '.bin'];
+          if (second !== first) urls.push('sky/cat/s' + second + '.bin');
+          urls.push('sky/lab/' + centre + '.bin');
+          for (var i = 0; i < urls.length; i++) {
+            var link = document.createElement('link');
+            link.rel = 'preload';
+            link.as = 'fetch';
+            link.crossOrigin = 'anonymous';
+            link.href = new URL(urls[i], document.baseURI).href;
+            document.head.appendChild(link);
+          }
+        } catch (e) { /* 预取失败不影响正常装载 */ }
+      })();
+    </script>
   </head>
   <body>
-    <div id="root"></div>
-    <script type="module" src="/src/main.tsx"></script>
+    <main data-ready="waiting">
+      <h1>天文馆星名放映台</h1>
+      <nav aria-label="星图选择">
+        <label>
+          朝向
+          <select id="centre">
+            <option value="0">0 度</option>
+            <option value="354">354 度</option>
+            <option value="356">356 度</option>
+            <option value="358">358 度</option>
+            <option value="120">120 度</option>
+          </select>
+        </label>
+        <span class="badge">
+          当前已接收朝向：<output id="requested-bearing">—</output>
+        </span>
+        <span class="badge">
+          屏上画面朝向：<span id="frame-bearing">—</span>
+        </span>
+      </nav>
+
+      <!-- 放映核心区为静态元素，由无 React 依赖的引导模块直接驱动，
+           保证首屏关键路径不被 React 大包的解析执行阻塞。 -->
+      <div class="chart" id="chart" data-ready="waiting">
+        <canvas id="sky" width="240" height="120" aria-label="放映星图"></canvas>
+        <div id="names" aria-disabled="true"></div>
+      </div>
+
+      <p id="status" role="status">等待星图</p>
+      <div class="readouts">
+        <span>点读：<output id="readout">停用</output></span>
+        <span>屏上星名：<output id="label-count">0</output> 个</span>
+        <span>星点：<output id="dot-count">0</output> 个</span>
+        <span>本会话实收星图资料：<output id="traffic-bytes">0</output> / 8192 字节</span>
+      </div>
+
+      <div id="react-panels"></div>
+    </main>
+    <!-- React 面板由 boot-projector 在首帧出画后动态导入，不占首屏关键路径 -->
+    <script type="module" src="/src/boot-projector.ts"></script>
   </body>
 </html>

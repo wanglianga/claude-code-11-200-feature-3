@@ -1,282 +1,268 @@
-// 投影与绘制：一次出画 = 左右两块幕布各自从经度索引取候选、按编号升序绘制。
-// 投影判断计数（候选记录数）与索引组织量严格分开记账。
-
+// 绘制与帧串行控制器（关键路径命令式提交，保证 120ms 节拍下准时可点读）。
+// 规则：
+// - 选择串行处理：一次朝向选择未完整出画前，后续选择排队等待（重复朝向同样等）。
+// - 新画面就绪前不清屏：上一幅已呈现画面（连同其旧朝向标记）原样留在屏上，
+//   期间停用点读；新帧的星点（canvas）与星名（标签 DOM）在数据齐备的同一同步
+//   任务内原子交换，同属一次选择的画面才标可点读。
+// - 跨 0 度由 geometry.shortestDelta 按实际星位投影。
 import {
-  BOX_RADIUS,
-  BOX_SIZE,
-  COMBINED_WIDTH,
-  COLUMNS_PER_DEGREE,
   DAY_SKY,
   INK,
-  LEFT_DELTA,
-  RIGHT_DELTA,
-  SCREEN_HEIGHT,
-  SCREEN_WIDTH,
-  wrapDelta,
+  starBox,
+  project,
+  type Box,
+  type Dot,
   type Star,
 } from './geometry';
-import {
-  buildCatalogIndex,
-  selectCandidates,
-  type CatalogIndex,
-} from './catalog';
+import { loadWindowStars, loadLabelPlan, prefetchNeighborPlans, type LabelPlan } from './catalog';
+import { trafficEntries } from './traffic';
 
-export type Edition = 'A' | 'B';
-export type Side = 'left' | 'right';
-
-/** 全流程允许的投影判断累计上限（第一幅至最后一幅）。 */
-export const JUDGMENT_BUDGET = 5000;
-
-export interface ScreenStat {
-  side: Side;
-  /** 该幕本帧实际参与投影判断的星记录数（重复参与照计）。 */
-  judgments: number;
-  /** 该幕本帧实际落笔画出的方块数。 */
-  drawn: number;
-  /** 该幕从取候选到绘制完成的等待，毫秒。 */
-  waitMs: number;
+export interface PresentedFrame {
+  centre: number;
+  dots: Dot[];
+  boxes: Box[];
+  presentedAt: number;
 }
 
-export interface FrameRecord {
+export interface SelectionRecord {
   seq: number;
-  edition: Edition;
   centre: number;
-  left: ScreenStat;
-  right: ScreenStat;
-  /** 两幕合计投影判断数。 */
-  frameJudgments: number;
-  /** 从第一幅累计到本幅的投影判断数。 */
-  cumulativeJudgments: number;
-  /** 同时在左右幕各画出一部分的星编号（跨接缝星）。 */
-  seamIds: number[];
-  /** 本帧从发起到两块幕布均出画的总等待，毫秒。 */
-  totalWaitMs: number;
+  selectedAt: number; // 讲解员选择入队（已接收）时刻
+  dataReadyAt: number; // 星表与标签资料齐备时刻
+  presentedAt: number; // 完整出画、可点读时刻
+  retainedCentre: number | null; // 选择入队时屏上保留的旧朝向
+  fetched: { url: string; bytes: number }[]; // 本次选择实际新到的资料
 }
 
-export interface OrganizeStat {
-  edition: Edition;
-  /** 首次出画前组织进索引的记录量。 */
-  records: number;
-  /** 组织（含星表装载等待）耗时，毫秒。 */
-  elapsedMs: number;
-}
-
-interface PaintResult {
-  stat: ScreenStat;
-  drawnIds: number[];
-}
-
-function paintScreen(
-  ctx: CanvasRenderingContext2D,
-  index: CatalogIndex,
-  centre: number,
-  side: Side,
-): PaintResult {
-  const startedAt = performance.now();
-  const span = side === 'left' ? LEFT_DELTA : RIGHT_DELTA;
-  const { stars, judgments } = selectCandidates(
-    index,
-    centre * COLUMNS_PER_DEGREE,
-    span[0],
-    span[1],
-  );
-
-  // 编号大的星后画，盖住编号小的星。
-  const ordered = [...stars].sort((a, b) => a.id - b.id);
-
-  ctx.fillStyle = DAY_SKY;
-  ctx.fillRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
-
-  const origin = centre * COLUMNS_PER_DEGREE;
-  for (const star of ordered) {
-    const delta = wrapDelta(star.longitude - origin);
-    const combinedX = delta + COMBINED_WIDTH / 2;
-    const localX = side === 'left' ? combinedX : combinedX - SCREEN_WIDTH;
-    ctx.fillStyle = INK[star.ink];
-    // 画布会自动按幕布边界裁切，越界部分只画可见范围。
-    ctx.fillRect(
-      Math.round(localX) - BOX_RADIUS,
-      star.height - BOX_RADIUS,
-      BOX_SIZE,
-      BOX_SIZE,
-    );
-  }
-
-  return {
-    stat: {
-      side,
-      judgments,
-      drawn: ordered.length,
-      waitMs: performance.now() - startedAt,
-    },
-    drawnIds: ordered.map((star: Star) => star.id),
-  };
-}
-
-function intersectSorted(a: number[], b: number[]): number[] {
-  const out: number[] = [];
-  let i = 0;
-  let j = 0;
-  while (i < a.length && j < b.length) {
-    if (a[i] === b[j]) {
-      out.push(a[i]);
-      i += 1;
-      j += 1;
-    } else if (a[i] < b[j]) i += 1;
-    else j += 1;
-  }
-  return out;
-}
-
-function nextAnimationFrame(): Promise<void> {
-  return new Promise((resolve) => requestAnimationFrame(() => resolve()));
-}
-
-export interface Snapshot {
-  ready: boolean;
-  edition: Edition;
+export interface SkyEvent {
+  kind: 'received' | 'presented';
+  seq: number;
   centre: number;
-  frames: FrameRecord[];
-  organize: OrganizeStat[];
-  cumulativeJudgments: number;
-  budgetLeft: number;
-  budgetOk: boolean;
+  at: number;
+  retainedCentre: number | null; // 仅 received：入队瞬间屏上旧画面朝向
 }
 
-/**
- * 放映台控制器：串行化每次转向，保证两块幕布实际出画后才接受下一动作；
- * 同一帧左右幕使用同一个星表索引（同一次选择），不会各遍历一遍全表。
- */
-export class PlanetariumController {
-  private indexes = new Map<Edition, CatalogIndex>();
-  private organizeStats: OrganizeStat[] = [];
-  private frames: FrameRecord[] = [];
-  private cumulativeJudgments = 0;
+export interface SkySnapshot {
+  seq: number;
+  requested: number; // 当前已接收的朝向
+  waiting: boolean; // 当前朝向是否未就绪
+  frame: PresentedFrame | null; // 屏上真实呈现的完整画面
+  readoutId: number | null; // 最近一次点读报出的星号
+  problem: string;
+  history: SelectionRecord[];
+  events: SkyEvent[];
+}
+
+interface QueuedSelection {
+  seq: number;
+  centre: number;
+  enqueuedAt: number;
+}
+
+type Listener = (snap: SkySnapshot) => void;
+
+export class FrameController {
+  readonly snapshot: SkySnapshot;
+
+  private readonly ctx: CanvasRenderingContext2D;
+  private readonly canvas: HTMLCanvasElement;
+  private readonly listeners = new Set<Listener>();
+  private readonly queue: QueuedSelection[] = [];
+  private running = false;
   private seq = 0;
-  private tail: Promise<unknown> = Promise.resolve();
-  private leftCtx: CanvasRenderingContext2D | null = null;
-  private rightCtx: CanvasRenderingContext2D | null = null;
-  private listeners = new Set<() => void>();
-  private snapshotCache: Snapshot | null = null;
 
-  edition: Edition = 'A';
-  centre = 350;
-  ready = false;
-
-  bind(left: HTMLCanvasElement, right: HTMLCanvasElement): void {
-    this.leftCtx = left.getContext('2d');
-    this.rightCtx = right.getContext('2d');
-  }
-
-  subscribe(listener: () => void): () => void {
-    this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
-  }
-
-  private emit(): void {
-    this.snapshotCache = null;
-    this.listeners.forEach((listener) => listener());
-  }
-
-  getSnapshot(): Snapshot {
-    if (!this.snapshotCache) {
-      this.snapshotCache = {
-        ready: this.ready,
-        edition: this.edition,
-        centre: this.centre,
-        frames: [...this.frames],
-        organize: [...this.organizeStats],
-        cumulativeJudgments: this.cumulativeJudgments,
-        budgetLeft: JUDGMENT_BUDGET - this.cumulativeJudgments,
-        budgetOk: this.cumulativeJudgments <= JUDGMENT_BUDGET,
-      };
-    }
-    return this.snapshotCache;
-  }
-
-  /** 首次出画前组织星表索引；同一版只组织一次，组织量单独记账。 */
-  private async ensureIndex(edition: Edition): Promise<CatalogIndex> {
-    const cached = this.indexes.get(edition);
-    if (cached) return cached;
-    const index = await buildCatalogIndex(edition);
-    this.indexes.set(edition, index);
-    this.organizeStats.push({
-      edition,
-      records: index.organizeRecords,
-      elapsedMs: index.organizeMs,
+  constructor(
+    canvas: HTMLCanvasElement,
+    private readonly namesEl: HTMLElement,
+    private readonly frameBearingEl: HTMLElement,
+    private readonly statusEl: HTMLElement,
+    private readonly readoutEl: HTMLElement,
+    initialCentre: number,
+  ) {
+    this.snapshot = {
+      seq: 0,
+      requested: initialCentre,
+      waiting: true,
+      frame: null,
+      readoutId: null,
+      problem: '',
+      history: [],
+      events: [],
+    };
+    this.ctx = canvas.getContext('2d')!;
+    this.canvas = canvas;
+    this.namesEl.addEventListener('click', (event) => {
+      const span = (event.target as HTMLElement).closest<HTMLElement>('[data-id]');
+      if (!span || this.snapshot.waiting) return;
+      this.readout(Number(span.dataset.id));
     });
-    return index;
   }
 
-  /** 排队一个出画动作，等待两块幕布都实际完成绘制后才 resolve。 */
-  show(edition: Edition, centre: number): Promise<FrameRecord> {
-    const job = this.tail.then(() => this.render(edition, centre));
-    this.tail = job.catch(() => undefined);
-    return job;
+  subscribe(fn: Listener): () => void {
+    this.listeners.add(fn);
+    fn(this.snapshot);
+    return () => this.listeners.delete(fn);
   }
 
-  private async render(edition: Edition, centre: number): Promise<FrameRecord> {
-    if (!this.leftCtx || !this.rightCtx) {
-      throw new Error('幕布尚未绑定');
-    }
-    const frameStartedAt = performance.now();
-    const index = await this.ensureIndex(edition);
+  private emit() {
+    for (const fn of this.listeners) fn({ ...this.snapshot });
+  }
 
-    const left = paintScreen(this.leftCtx, index, centre, 'left');
-    const right = paintScreen(this.rightCtx, index, centre, 'right');
-    const seamIds = intersectSorted(left.drawnIds, right.drawnIds);
+  private markWaiting(centre: number) {
+    this.snapshot.waiting = true;
+    this.snapshot.readoutId = null;
+    // 命令式即时反映到 DOM，保证 select() 返回的同一同步任务内点读已停用
+    // （React 的重渲染稍后只会协调成相同值）。
+    this.namesEl.setAttribute('aria-disabled', 'true');
+    this.readoutEl.textContent = '停用';
+    this.statusEl.textContent = `等待星图（已接收朝向 ${centre}°）`;
+    this.canvas.parentElement!.dataset.ready = 'waiting';
+  }
 
-    const frameJudgments = left.stat.judgments + right.stat.judgments;
-    this.cumulativeJudgments += frameJudgments;
-    if (this.cumulativeJudgments > JUDGMENT_BUDGET) {
-      throw new Error(
-        `投影判断预算超限：累计 ${this.cumulativeJudgments} > ${JUDGMENT_BUDGET}`,
-      );
-    }
+  private markReady(centre: number) {
+    this.snapshot.waiting = false;
+    this.snapshot.readoutId = null;
+    this.namesEl.setAttribute('aria-disabled', 'false');
+    this.readoutEl.textContent = '待点读';
+    this.statusEl.textContent = `星图就绪（屏上朝向 ${centre}°）`;
+    this.canvas.parentElement!.dataset.ready = 'ready';
+  }
 
-    // 等待浏览器实际把两块幕布提交到画面，再认定“出画”完成。
-    await nextAnimationFrame();
-    await nextAnimationFrame();
-
-    const record: FrameRecord = {
-      seq: (this.seq += 1),
-      edition,
+  // 讲解员选择一个朝向：仅登记入队，绝不打断正在出画的帧。
+  select(centre: number) {
+    const seq = ++this.seq;
+    const retainedCentre = this.snapshot.frame ? this.snapshot.frame.centre : null;
+    this.queue.push({ seq, centre, enqueuedAt: performance.now() });
+    this.snapshot.requested = centre;
+    this.snapshot.events.push({
+      kind: 'received',
+      seq,
       centre,
-      left: left.stat,
-      right: right.stat,
-      frameJudgments,
-      cumulativeJudgments: this.cumulativeJudgments,
-      seamIds,
-      totalWaitMs: performance.now() - frameStartedAt,
-    };
-    this.edition = edition;
-    this.centre = centre;
-    this.ready = true;
-    this.frames.push(record);
+      at: performance.now(),
+      retainedCentre,
+    });
+    this.markWaiting(centre);
     this.emit();
-    return record;
+    void this.drain();
   }
 
-  /** 走查开始前归零帧计数（索引组织量保留，供复核）。 */
-  resetWalkthrough(): void {
-    this.frames = [];
-    this.cumulativeJudgments = 0;
-    this.seq = 0;
-    this.ready = false;
-    this.emit();
-  }
-
-  readPixels(): { left: number[]; right: number[] } {
-    if (!this.leftCtx || !this.rightCtx) {
-      throw new Error('幕布尚未绑定');
+  private async drain() {
+    if (this.running) return;
+    this.running = true;
+    try {
+      while (this.queue.length) {
+        const item = this.queue.shift()!;
+        await this.present(item);
+      }
+    } finally {
+      this.running = false;
     }
-    return {
-      left: Array.from(
-        this.leftCtx.getImageData(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT).data,
-      ),
-      right: Array.from(
-        this.rightCtx.getImageData(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT).data,
-      ),
-    };
+  }
+
+  private async present(item: QueuedSelection) {
+    const { seq, centre, enqueuedAt: selectedAt } = item;
+    const trafficBefore = trafficEntries().length;
+    this.snapshot.seq = seq;
+    this.snapshot.requested = centre;
+    this.snapshot.problem = '';
+    this.markWaiting(centre);
+    this.emit();
+
+    let stars: Star[];
+    let plan: LabelPlan;
+    try {
+      [stars, plan] = await Promise.all([
+        loadWindowStars(centre),
+        loadLabelPlan(centre),
+      ]);
+    } catch (err) {
+      this.snapshot.problem = err instanceof Error ? err.message : '星图资料无法读取';
+      this.statusEl.textContent = this.snapshot.problem;
+      this.emit();
+      return;
+    }
+    const dataReadyAt = performance.now();
+
+    // 星点与标签必须同属一次选择：预制计划的星点数须与实算投影一致。
+    const dots = project(stars, centre);
+    if (dots.length !== plan.dotCount || plan.centre !== centre) {
+      this.snapshot.problem = '星点与标签资料不属于同一次选择';
+      this.statusEl.textContent = this.snapshot.problem;
+      this.emit();
+      return;
+    }
+
+    // 数据在同一任务内齐备后立即原子交换画布与标签；浏览器下一次合成即上屏，
+    // 等待期间上一幅画面（含旧朝向）原样保留、点读停用。
+    this.paint(dots);
+    this.renderLabels(plan.boxes);
+    this.frameBearingEl.textContent = `${centre}°`;
+    const presentedAt = performance.now();
+    const frame: PresentedFrame = { centre, dots, boxes: plan.boxes, presentedAt };
+    this.snapshot.frame = frame;
+    this.markReady(centre);
+    const retainedCentre = this.snapshot.events.find(
+      (e) => e.kind === 'received' && e.seq === seq,
+    )?.retainedCentre ?? null;
+    this.snapshot.history.push({
+      seq,
+      centre,
+      selectedAt,
+      dataReadyAt,
+      presentedAt,
+      retainedCentre,
+      fetched: trafficEntries()
+        .slice(trafficBefore)
+        .map((e) => ({ url: e.url, bytes: e.bytes })),
+    });
+    this.snapshot.events.push({
+      kind: 'presented',
+      seq,
+      centre,
+      at: presentedAt,
+      retainedCentre: null,
+    });
+    this.emit();
+    // 出画后立即预取相邻朝向的标签计划：fetch 只负责发起，80ms 的网络等待
+    // 与当前帧讲解时间并行，下一站选择到来时即纯缓存命中。
+    prefetchNeighborPlans(centre, [-2, 2, -4, 4]);
+  }
+
+  private paint(dots: Dot[]) {
+    const { ctx } = this;
+    ctx.fillStyle = DAY_SKY;
+    ctx.fillRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+    // 星号升序绘制，较大编号后画，盖住较小编号。
+    for (const dot of dots) {
+      const box = starBox(dot);
+      ctx.fillStyle = INK[dot.ink];
+      ctx.fillRect(box.x, box.y, box.w, box.h);
+    }
+  }
+
+  // 标签按附件尺寸以 2 倍 CSS 像素定位（画布 240×120 原生，显示 480×240）。
+  private renderLabels(boxes: Box[]) {
+    const frag = document.createDocumentFragment();
+    for (const box of boxes) {
+      const span = document.createElement('span');
+      span.className = 'star-label';
+      span.dataset.id = String(box.id);
+      span.style.left = `${box.x * 2}px`;
+      span.style.top = `${box.y * 2}px`;
+      span.textContent = `S${box.id}`;
+      frag.appendChild(span);
+    }
+    this.namesEl.replaceChildren(frag);
+  }
+
+  // 点名字报星号：仅当当前朝向已就绪、标签属于屏上这一次选择时生效。
+  readout(id: number): number | null {
+    if (this.snapshot.waiting || !this.snapshot.frame) return null;
+    if (this.snapshot.frame.centre !== this.snapshot.requested) return null;
+    if (!this.snapshot.frame.boxes.some((b) => b.id === id)) return null;
+    this.snapshot.readoutId = id;
+    this.readoutEl.textContent = `S${id}`;
+    this.emit();
+    return id;
   }
 }
